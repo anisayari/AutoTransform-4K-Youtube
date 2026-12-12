@@ -144,6 +144,8 @@ class YouTubeService:
         official_thumbnail_url: str | None,
         pytube_thumbnail_url: str | None,
     ) -> tuple[Path, str]:
+        if not re.fullmatch(r"[a-zA-Z0-9_-]{11}", video_id):
+            raise ValueError("Invalid YouTube video ID.")
         candidates = [
             ("official", official_thumbnail_url),
             ("pytube", pytube_thumbnail_url),
@@ -158,10 +160,9 @@ class YouTubeService:
             try:
                 download_image(url, destination)
                 logger.info(
-                    "Thumbnail download success video_id=%s source=%s url=%s",
+                    "Thumbnail download success video_id=%s source=%s",
                     video_id,
                     source_name,
-                    url,
                 )
                 return destination, source_name
             except Exception as exc:  # noqa: BLE001

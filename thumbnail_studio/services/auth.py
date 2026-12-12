@@ -10,6 +10,7 @@ from google.oauth2.credentials import Credentials
 from google_auth_oauthlib.flow import Flow
 
 from thumbnail_studio.config import AppConfig
+from thumbnail_studio.services.files import atomic_destination
 
 
 def _normalize_url(value: str) -> str:
@@ -151,8 +152,8 @@ def load_credentials(settings: AppConfig) -> Credentials | None:
 
 
 def save_credentials(token_path: Path, credentials: Credentials) -> None:
-    token_path.parent.mkdir(parents=True, exist_ok=True)
-    token_path.write_text(credentials.to_json(), encoding="utf-8")
+    with atomic_destination(token_path) as temporary:
+        temporary.write_text(credentials.to_json(), encoding="utf-8")
 
 
 def clear_credentials(token_path: Path) -> None:
@@ -160,11 +161,7 @@ def clear_credentials(token_path: Path) -> None:
         token_path.unlink()
 
 
-def credentials_status(
-    settings: AppConfig,
-    *,
-    include_gemini_secret: bool = False,
-) -> dict[str, object]:
+def credentials_status(settings: AppConfig) -> dict[str, object]:
     creds = load_credentials(settings)
     oauth_config = oauth_client_config_status(settings)
     status = {
@@ -186,6 +183,4 @@ def credentials_status(
         "oauthConfiguredOrigins": oauth_config["configuredOrigins"],
         "oauthConfigMessage": oauth_config["message"],
     }
-    if include_gemini_secret:
-        status["geminiApiKey"] = settings.gemini_api_key
     return status

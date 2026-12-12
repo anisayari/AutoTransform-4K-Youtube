@@ -1,10 +1,13 @@
 .env
+.env.*
+!.env.example
+client_secret*.json
+youtube_token.json
 .DS_Store
 .pytest_cache/
 .venv/
 __pycache__/
 *.pyc
-instance/youtube_token.json
 instance/logs/
 instance/media/downloads/*
 instance/media/generated/*

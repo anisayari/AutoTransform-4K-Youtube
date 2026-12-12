@@ -88,8 +88,8 @@
                       name="gemini_api_key"
                       class="form-input"
                       type="password"
-                      value="{{ auth_status.geminiApiKey if auth_status.geminiConfigured else '' }}"
-                      placeholder="AIza..."
+                      required
+                      placeholder="{{ 'Enter a replacement key' if auth_status.geminiConfigured else 'AIza...' }}"
                       autocomplete="off"
                       spellcheck="false"
                     >
@@ -113,7 +113,7 @@
                     </button>
                   </div>
                   {% if auth_status.geminiConfigured %}
-                  <p class="form-hint">Loaded from <code>{{ auth_status.envPath }}</code>. The key stays hidden until you click the eye icon.</p>
+                  <p class="form-hint">A key is already configured. Enter a new one only to replace it.</p>
                   {% else %}
                   <p class="form-hint">Stored in <code>{{ auth_status.envPath }}</code>.</p>
                   {% endif %}

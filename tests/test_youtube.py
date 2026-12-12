@@ -171,3 +171,13 @@ def test_is_short_video_uses_simple_under_three_minutes_rule():
             "contentDetails": {"duration": "PT4M"},
         }
     )
+
+
+def test_rejects_video_ids_that_are_not_filename_safe(tmp_path):
+    import pytest
+
+    service = object.__new__(YouTubeService)
+    service.settings = SimpleNamespace(downloads_dir=tmp_path)
+    with pytest.raises(ValueError, match="Invalid YouTube video ID"):
+        service.download_thumbnail("../not-valid", None, None)
+    assert not list(tmp_path.iterdir())

@@ -56,12 +56,14 @@ def test_index_renders(client):
     assert b"data-oauth-warning-link" in response.data
 
 
-def test_setup_prefills_existing_gemini_key_as_hidden_input(client):
+def test_setup_never_sends_existing_gemini_key_to_browser(client):
     response = client.get("/setup")
 
     assert response.status_code == 200
     assert b'aria-label="Show Gemini API key"' in response.data
-    assert b'value="test-gemini-key"' in response.data
+    assert b"test-gemini-key" not in response.data
+    assert b"Enter a replacement key" in response.data
+    assert b"test-gemini-key" not in client.get("/api/session").data
     assert b"Before you continue" in response.data
 
 
@@ -439,6 +441,7 @@ def test_setup_gemini_saves_key_in_env_file(
 
     assert response.status_code == 200
     assert b"Base setup is ready" in response.data
+    assert b"AIza-test-setup" not in response.data
     assert "GEMINI_API_KEY='AIza-test-setup'" in env_file.read_text(encoding="utf-8")
 
 
@@ -475,6 +478,8 @@ def test_setup_google_client_secret_upload_saves_json(
 
     assert response.status_code == 200
     assert b"Base setup is ready" in response.data
+    if os.name == "posix":
+        assert client_secret.stat().st_mode & 0o077 == 0
     assert '"client_id": "id"' in client_secret.read_text(encoding="utf-8")
 
 

@@ -211,7 +211,7 @@ def setup():
     message, error_message = setup_feedback()
     return render_template(
         "setup.html",
-        auth_status=credentials_status(app_settings, include_gemini_secret=True),
+        auth_status=credentials_status(app_settings),
         setup_message=message,
         setup_error=error_message,
     )
