@@ -18,6 +18,9 @@ const state = {
   activeJobId: null,
   activeJobVideoIds: new Set(),
   activeJobPollTimer: null,
+  pollVersion: 0,
+  pollFailures: 0,
+  hideProgressTimer: null,
 };
 
 const $ = (sel) => document.querySelector(sel);
@@ -35,6 +38,9 @@ const selectionCount = $("#selectionCount");
 const batchProgress = $("#batchProgress");
 const batchProgressFill = $("#batchProgressFill");
 const batchProgressLabel = $("#batchProgressLabel");
+const checkBatchButton = $("#checkBatchButton");
+const stopBatchButton = $("#stopBatchButton");
+const dismissBatchButton = $("#dismissBatchButton");
 const costPerImage = $("#costPerImage");
 const selectionCost = $("#selectionCost");
 const toastContainer = $("#toastContainer");
@@ -150,7 +156,15 @@ function normalizeVideo(video) {
 }
 
 function normalizeVideos(videos) {
-  return videos.map((video) => normalizeVideo(video));
+  if (!Array.isArray(videos)) throw new Error("Video list unavailable.");
+  const ids = new Set();
+  return videos.map((video) => {
+    if (typeof video?.id !== "string" || !video.id.trim() || ids.has(video.id)) {
+      throw new Error("Invalid or duplicate video in the list.");
+    }
+    ids.add(video.id);
+    return normalizeVideo(video);
+  });
 }
 
 function clearVideoCache() {
@@ -185,10 +199,10 @@ function restoreVideoCache() {
     if (!raw) return false;
 
     const parsed = JSON.parse(raw);
-    if (!parsed || !Array.isArray(parsed.videos)) return false;
+    if (!parsed || !Array.isArray(parsed.videos) || !parsed.videos.length) return false;
 
-    state.channel = parsed.channel && typeof parsed.channel === "object" ? parsed.channel : null;
     state.videos = normalizeVideos(parsed.videos);
+    state.channel = parsed.channel && typeof parsed.channel === "object" ? parsed.channel : null;
     state.selectedVideoIds = new Set();
     return true;
   } catch {
@@ -230,7 +244,7 @@ function updateSelection() {
   const count = state.selectedVideoIds.size;
   selectionCount.textContent = count;
   transformBtn.disabled = !count || state.batchRunning || state.loadingVideos;
-  refreshButton.disabled = state.loadingVideos || state.batchRunning;
+  refreshButton.disabled = !bootstrap.connected || state.loadingVideos || state.batchRunning;
   selectVisibleBtn.disabled = !state.videos.length || state.batchRunning || state.loadingVideos;
   clearSelectionBtn.disabled = !count || state.batchRunning || state.loadingVideos;
 
@@ -240,6 +254,7 @@ function updateSelection() {
   });
 
   document.querySelectorAll("[data-select-id]").forEach((checkbox) => {
+    checkbox.disabled = state.batchRunning || state.loadingVideos;
     checkbox.checked = state.selectedVideoIds.has(checkbox.dataset.selectId);
   });
 
@@ -281,9 +296,7 @@ function renderVideoSkeletons() {
   channelTitle.textContent = state.channel?.title || "Loading videos";
   mainSubtitle.textContent = "Fetching your latest long-form videos.";
   videoCount.textContent = "Loading...";
-  selectionCount.textContent = "0";
-  transformBtn.disabled = true;
-  refreshButton.disabled = true;
+  updateSelection();
   videosGrid.innerHTML = cards;
 }
 
@@ -326,6 +339,9 @@ function renderCardStatus(video) {
   }
   if (video.jobState === "queued") {
     return '<div class="card-status processing"><span class="spinner spinner-sm"></span> Queued for Gemini.</div>';
+  }
+  if (video.jobState === "skipped") {
+    return '<div class="card-status">Skipped at your request.</div>';
   }
   if (video.jobState === "success") {
     return '<div class="card-status success">4K thumbnail uploaded.</div>';
@@ -444,16 +460,21 @@ function renderVideos() {
 async function fetchJson(url, options = {}) {
   const response = await fetch(url, {
     headers: { "Content-Type": "application/json" },
+    signal: AbortSignal.timeout(30_000),
+    cache: "no-store",
     ...options,
   });
-  const data = await response.json();
-  if (!response.ok || !data.ok) {
-    throw new Error(data.message || "Request failed.");
+  const data = await response.json().catch(() => null);
+  if (!response.ok || !data?.ok) {
+    const error = new Error(data?.message || "Request failed. Check the local server.");
+    error.status = response.status;
+    throw error;
   }
   return data;
 }
 
-async function loadVideos({ showToast = true } = {}) {
+async function loadVideos({ showToast: notify = true } = {}) {
+  if (state.loadingVideos || state.batchRunning) return;
   if (!bootstrap.connected) {
     renderVideos();
     return;
@@ -466,12 +487,13 @@ async function loadVideos({ showToast = true } = {}) {
   state.loadingVideos = true;
   renderVideos();
 
-  if (showToast) {
+  if (notify) {
     showToast("Loading videos...", "info", 2000);
   }
 
   try {
     const payload = await fetchJson("/api/videos");
+    if (!bootstrap.connected) return;
     state.channel = payload.channel;
     state.videos = mergeIncomingVideos(payload.videos);
     const availableIds = new Set(state.videos.map((video) => video.id));
@@ -479,8 +501,9 @@ async function loadVideos({ showToast = true } = {}) {
       [...state.selectedVideoIds].filter((id) => availableIds.has(id)),
     );
     persistVideoCache();
-    showToast(`${formatVideoCount(state.videos.length)} loaded.`, "success");
+    if (notify) showToast(`${formatVideoCount(state.videos.length)} loaded.`, "success");
   } catch (error) {
+    if (!bootstrap.connected) return;
     state.channel = previousChannel;
     state.videos = previousVideos;
     state.selectedVideoIds = previousSelection;
@@ -504,6 +527,7 @@ function updateVideoComparePosition(videoId, position) {
 }
 
 function stopJobPolling() {
+  state.pollVersion++;
   if (state.activeJobPollTimer) {
     window.clearTimeout(state.activeJobPollTimer);
     state.activeJobPollTimer = null;
@@ -541,6 +565,10 @@ function applyJobSnapshot(snapshot) {
       };
     }
 
+    if (snapshot.status === "cancelled" || (snapshot.cancelRequested && snapshot.currentVideoId !== video.id)) {
+      return { ...video, jobState: "skipped", jobMessage: "", jobLog: "" };
+    }
+
     if (snapshot.currentVideoId === video.id && snapshot.status === "running") {
       return {
         ...video,
@@ -565,7 +593,7 @@ function applyJobSnapshot(snapshot) {
   const totalCount = snapshot.totalCount || 0;
   const completedCount = snapshot.completedCount || 0;
   const percent = totalCount ? Math.round((completedCount / totalCount) * 100) : 0;
-  const detail = snapshot.currentVideoTitle
+  const detail = !snapshot.cancelRequested && snapshot.currentVideoTitle
     ? `Processing "${snapshot.currentVideoTitle}"`
     : snapshot.message;
 
@@ -579,77 +607,171 @@ function applyJobSnapshot(snapshot) {
   renderVideos();
 }
 
-function finishJob(snapshot) {
+const ACTIVE_JOB_KEY = "thumbnailStudio.activeJob.v1";
+const TERMINAL_STATUSES = new Set(["completed", "partial", "failed", "cancelled"]);
+
+function saveTracking() {
+  try {
+    if (!state.activeJobId) {
+      sessionStorage.removeItem(ACTIVE_JOB_KEY);
+      return;
+    }
+    // Restore progress by GET only. Never persist the prompt or replay a POST.
+    sessionStorage.setItem(ACTIVE_JOB_KEY, JSON.stringify({
+      jobId: state.activeJobId,
+      videoIds: [...state.activeJobVideoIds],
+      selection: [...state.selectedVideoIds],
+      channelId: state.channel?.channelId,
+    }));
+  } catch {
+    // Tracking in the current page still works with storage disabled.
+  }
+}
+
+function startTracking(jobId, videoIds) {
+  stopJobPolling();
+  window.clearTimeout(state.hideProgressTimer);
+  state.activeJobId = jobId;
+  state.activeJobVideoIds = new Set(videoIds);
+  state.batchRunning = true;
+  state.pollFailures = 0;
+  batchProgress.style.display = "block";
+  batchProgressFill.style.width = "0%";
+  batchProgressLabel.textContent = "Checking job status…";
+  stopBatchButton.hidden = true;
+  checkBatchButton.hidden = true;
+  dismissBatchButton.hidden = true;
+  saveTracking();
+  renderVideos();
+}
+
+function clearTracking() {
   stopJobPolling();
   state.batchRunning = false;
   state.activeJobId = null;
   state.activeJobVideoIds = new Set();
-
-  const failedIds = new Set(snapshot.failed.map((item) => item.videoId).filter(Boolean));
-  state.selectedVideoIds = new Set(
-    [...state.selectedVideoIds].filter((videoId) => failedIds.has(videoId)),
-  );
-
-  applyJobSnapshot(snapshot);
-  showToast(snapshot.message, snapshot.hasFailures ? "error" : "success", 6000);
-
-  window.setTimeout(() => {
-    batchProgress.style.display = "none";
-  }, 2500);
+  stopBatchButton.hidden = true;
+  checkBatchButton.hidden = true;
+  dismissBatchButton.hidden = true;
+  saveTracking();
 }
 
-async function pollJob(jobId) {
+function restoreTracking() {
+  if (!bootstrap.connected) {
+    saveTracking();
+    return;
+  }
+  let saved;
   try {
-    const snapshot = await fetchJson(`/api/transform-jobs/${jobId}`);
-    applyJobSnapshot(snapshot);
+    saved = JSON.parse(sessionStorage.getItem(ACTIVE_JOB_KEY));
+  } catch {
+    return;
+  }
+  if (!saved || !/^[0-9a-f]{32}$/.test(saved.jobId)
+    || !Array.isArray(saved.videoIds) || !saved.videoIds.length
+    || (state.channel?.channelId && saved.channelId && saved.channelId !== state.channel.channelId)) return;
+  const visible = new Set(state.videos.map((video) => video.id));
+  const selected = Array.isArray(saved.selection) ? saved.selection : [];
+  state.selectedVideoIds = new Set(selected.filter((id) => visible.has(id)));
+  startTracking(saved.jobId, saved.videoIds);
+  void pollJob(saved.jobId);
+}
 
-    if (["completed", "partial", "failed"].includes(snapshot.status)) {
-      finishJob(snapshot);
-      return;
-    }
-
-    state.activeJobPollTimer = window.setTimeout(() => {
-      void pollJob(jobId);
-    }, JOB_POLL_INTERVAL_MS);
-  } catch (error) {
-    stopJobPolling();
-    state.batchRunning = false;
-    state.activeJobId = null;
-    state.videos = state.videos.map((video) =>
-      state.activeJobVideoIds.has(video.id)
-        ? {
-            ...video,
-            jobState: "error",
-            jobMessage: "Could not refresh the async job status.",
-            jobLog: error.message || "",
-          }
-        : video,
-    );
-    state.activeJobVideoIds = new Set();
+function finishJob(snapshot) {
+  clearTracking();
+  // A single-card action must not discard the user's unrelated selection.
+  for (const result of snapshot.processed) state.selectedVideoIds.delete(result.videoId);
+  applyJobSnapshot(snapshot);
+  const type = snapshot.hasFailures ? "error" : snapshot.status === "cancelled" ? "info" : "success";
+  showToast(snapshot.message, type, 6000);
+  state.hideProgressTimer = window.setTimeout(() => {
     batchProgress.style.display = "none";
-    renderVideos();
-    showToast(error.message, "error", 6000);
+  }, 3500);
+}
+
+function acceptSnapshot(snapshot) {
+  if (snapshot.jobId !== state.activeJobId
+    || !Array.isArray(snapshot.videoIds) || !Array.isArray(snapshot.processed) || !Array.isArray(snapshot.failed)
+    || snapshot.videoIds.length !== state.activeJobVideoIds.size
+    || new Set(snapshot.videoIds).size !== snapshot.videoIds.length
+    || !snapshot.videoIds.every((id) => state.activeJobVideoIds.has(id))
+    || !Number.isInteger(snapshot.completedCount) || snapshot.completedCount < 0
+    || snapshot.totalCount !== snapshot.videoIds.length || snapshot.completedCount > snapshot.totalCount
+    || snapshot.completedCount !== snapshot.processed.length + snapshot.failed.length
+    || (TERMINAL_STATUSES.has(snapshot.status) && snapshot.status !== "cancelled" && snapshot.completedCount !== snapshot.totalCount)
+    || new Set([...snapshot.processed, ...snapshot.failed].map((item) => item?.videoId)).size !== snapshot.completedCount
+    || ![...snapshot.processed, ...snapshot.failed].every((item) => state.activeJobVideoIds.has(item?.videoId))
+    || (!TERMINAL_STATUSES.has(snapshot.status) && !["running", "queued"].includes(snapshot.status))) {
+    throw new Error("Incomplete job response.");
+  }
+  state.pollFailures = 0;
+  checkBatchButton.hidden = true;
+  dismissBatchButton.hidden = true;
+  if (TERMINAL_STATUSES.has(snapshot.status)) {
+    finishJob(snapshot);
+    return;
+  }
+
+  stopBatchButton.hidden = !!snapshot.cancelRequested
+    || snapshot.totalCount - snapshot.completedCount <= (snapshot.currentVideoId ? 1 : 0);
+  stopBatchButton.disabled = false;
+  applyJobSnapshot(snapshot);
+  state.activeJobPollTimer = window.setTimeout(() => void pollJob(snapshot.jobId), JOB_POLL_INTERVAL_MS);
+}
+
+async function pollJob(jobId, stop = false) {
+  if (!jobId || state.activeJobId !== jobId) return;
+  stopJobPolling();
+  const version = state.pollVersion;
+  checkBatchButton.disabled = true;
+  stopBatchButton.disabled = stop;
+  try {
+    const snapshot = await fetchJson(
+      `/api/transform-jobs/${encodeURIComponent(jobId)}${stop ? "/cancel" : ""}`,
+      stop ? { method: "POST", body: "{}" } : {},
+    );
+    if (version !== state.pollVersion || jobId !== state.activeJobId) return;
+    acceptSnapshot(snapshot);
+  } catch (error) {
+    if (version !== state.pollVersion || jobId !== state.activeJobId) return;
+    // A missing progress response says nothing about work already billed.
+    // Keep the lock and only retry the read, never the creation or stop request.
+    const missing = error.status === 404;
+    batchProgressLabel.textContent = missing
+      ? "No job record on this server. Check your channel before starting again."
+      : stop ? "Stop not confirmed. Checking status…" : "Status unavailable. Checking again…";
+    checkBatchButton.hidden = false;
+    dismissBatchButton.hidden = !missing;
+    stopBatchButton.hidden = true;
+    if (!missing) {
+      const delay = Math.min(20_000, JOB_POLL_INTERVAL_MS * 2 ** state.pollFailures++);
+      state.activeJobPollTimer = window.setTimeout(() => void pollJob(jobId), delay);
+    }
+  } finally {
+    if (version === state.pollVersion) checkBatchButton.disabled = false;
   }
 }
 
 async function queueTransformJob(targetVideos) {
-  if (!targetVideos.length) {
-    showToast("Select at least one video.", "error");
+  if (!bootstrap.connected || state.batchRunning || state.loadingVideos) return;
+  if (!targetVideos.length || !promptInput.value.trim()) {
+    showToast("Select a video and enter a prompt.", "error");
     return;
   }
   if (!bootstrap.geminiConfigured) {
     showToast("Add GEMINI_API_KEY in Setup before you start a batch.", "error");
     return;
   }
-  if (state.batchRunning) {
-    showToast("A transform job is already running.", "info");
-    return;
-  }
 
+  const bytes = crypto.getRandomValues(new Uint8Array(16));
+  const requestId = [...bytes].map((byte) => byte.toString(16).padStart(2, "0")).join("");
+  startTracking(requestId, targetVideos.map((video) => video.id));
+  batchProgressLabel.textContent = "Submitting selection…";
   try {
     const snapshot = await fetchJson("/api/transform-jobs", {
       method: "POST",
       body: JSON.stringify({
+        requestId,
         prompt: promptInput.value,
         videos: targetVideos.map((video) => ({
           id: video.id,
@@ -659,33 +781,38 @@ async function queueTransformJob(targetVideos) {
         })),
       }),
     });
-
-    state.batchRunning = true;
-    state.activeJobId = snapshot.jobId;
-    state.activeJobVideoIds = new Set(targetVideos.map((video) => video.id));
-
-    state.videos = state.videos.map((video) =>
-      state.activeJobVideoIds.has(video.id)
-        ? {
-          ...video,
-          jobState: "queued",
-          jobMessage: "Queued for Gemini.",
-          jobLog: "",
-        }
-        : video,
-    );
-
-    applyJobSnapshot(snapshot);
-    showToast(
-      `${formatVideoCount(targetVideos.length)} queued. Estimated Gemini cost: ${formatUsd(snapshot.estimatedCostUsd)}.`,
-      "info",
-      5000,
-    );
-    void pollJob(snapshot.jobId);
+    if (state.activeJobId !== requestId) return;
+    acceptSnapshot(snapshot);
+    if (state.batchRunning) {
+      showToast(
+        `${formatVideoCount(targetVideos.length)} queued. Estimated Gemini cost: ${formatUsd(snapshot.estimatedCostUsd)}.`,
+        "info", 5000,
+      );
+    }
   } catch (error) {
-    showToast(error.message, "error", 6000);
+    if (state.activeJobId !== requestId) return;
+    if (error.status >= 400 && error.status < 500) {
+      clearTracking();
+      batchProgress.style.display = "none";
+      renderVideos();
+      showToast(error.message, "error", 6000);
+      return;
+    }
+    batchProgressLabel.textContent = "Submission not confirmed. Checking status…";
+    void pollJob(requestId);
   }
 }
+
+checkBatchButton.addEventListener("click", () => void pollJob(state.activeJobId));
+stopBatchButton.addEventListener("click", () => void pollJob(state.activeJobId, true));
+dismissBatchButton.addEventListener("click", () => {
+  state.videos = state.videos.map((video) =>
+    ["queued", "processing"].includes(video.jobState) ? { ...video, jobState: null } : video
+  );
+  clearTracking();
+  batchProgress.style.display = "none";
+  renderVideos();
+});
 
 async function transformVideo(videoId) {
   const video = state.videos.find((item) => item.id === videoId);
@@ -737,7 +864,7 @@ videosGrid.addEventListener("click", (event) => {
 
 videosGrid.addEventListener("change", (event) => {
   const checkbox = event.target.closest("[data-select-id]");
-  if (!checkbox) return;
+  if (!checkbox || state.batchRunning || state.loadingVideos) return;
 
   if (checkbox.checked) {
     state.selectedVideoIds.add(checkbox.dataset.selectId);
@@ -782,21 +909,25 @@ clearSelectionBtn.addEventListener("click", () => {
 
 if (disconnectButton) {
   disconnectButton.addEventListener("click", async () => {
+    disconnectButton.disabled = true;
     try {
       await fetchJson("/auth/google/disconnect", { method: "POST", body: "{}" });
-      stopJobPolling();
+      clearTracking();
       clearVideoCache();
       bootstrap.connected = false;
+      disconnectButton.hidden = true;
+      $("#connectButton").hidden = false;
+      $("#youtubeStatus").classList.replace("badge-ok", "badge-warn");
+      $("#youtubeStatusText").textContent = "YouTube not connected";
       state.channel = null;
       state.videos = [];
       state.selectedVideoIds = new Set();
-      state.batchRunning = false;
-      state.activeJobId = null;
-      state.activeJobVideoIds = new Set();
+      state.loadingVideos = false;
       batchProgress.style.display = "none";
       renderVideos();
       showToast("YouTube session cleared.", "success");
     } catch (error) {
+      disconnectButton.disabled = false;
       showToast(error.message, "error");
     }
   });
@@ -820,10 +951,10 @@ document.addEventListener("keydown", (event) => {
   }
 });
 
-renderVideos();
-updateCostEstimate();
-if (!restoreVideoCache()) {
-  void loadVideos({ showToast: false });
-} else {
+async function initializeStudio() {
   renderVideos();
+  if (!restoreVideoCache()) await loadVideos({ showToast: false });
+  else renderVideos();
+  restoreTracking();
 }
+void initializeStudio();

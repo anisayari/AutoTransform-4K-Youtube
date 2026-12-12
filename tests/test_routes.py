@@ -624,3 +624,62 @@ def test_app_logging_writes_to_log_file(app):
 
     assert log_file.exists()
     assert "test log write" in log_file.read_text(encoding="utf-8")
+
+
+def test_async_request_validation_precedes_provider_setup(client, monkeypatch: pytest.MonkeyPatch):
+    monkeypatch.setattr("thumbnail_studio.routes.load_credentials", lambda _settings: FakeCredentials())
+
+    def unexpected(*args):
+        pytest.fail("No client should be created for an invalid selection")
+
+    monkeypatch.setattr("thumbnail_studio.routes.YouTubeService", unexpected)
+    for endpoint in ("/api/videos/batch-transform", "/api/transform-jobs"):
+        for bad in ([{}], {"videos": [None]}, {"videos": [{"id": "A"}, {"id": "A"}]},
+                    {"videos": [{"id": "A"}], "prompt": []}):
+            assert client.post(endpoint, json=bad).status_code == 400
+
+
+def test_stop_rejects_unknown_jobs(client, monkeypatch: pytest.MonkeyPatch):
+    monkeypatch.setattr("thumbnail_studio.routes.load_credentials", lambda _settings: FakeCredentials())
+    assert client.post("/api/transform-jobs/unknown/cancel").status_code == 404
+
+
+def test_async_request_ids_reuse_status_and_cancel_remaining_work(client, monkeypatch: pytest.MonkeyPatch):
+    from threading import Event
+
+    from thumbnail_studio.services.jobs import TransformJobStore
+
+    started = Event()
+    release = Event()
+    calls = []
+
+    def fake_run(item, prompt):
+        calls.append(item["id"])
+        started.set()
+        assert release.wait(5)
+        return {
+            "videoId": item["id"], "sourceUsed": "test", "archiveFilename": "a.jpg",
+            "uploadReadyFilename": "b.jpg", "model": "fake",
+        }
+
+    store = TransformJobStore(max_workers=1)
+    monkeypatch.setattr("thumbnail_studio.routes.load_credentials", lambda _settings: FakeCredentials())
+    monkeypatch.setattr("thumbnail_studio.routes.YouTubeService", lambda *args: object())
+    monkeypatch.setattr("thumbnail_studio.routes.GeminiService", lambda *args: object())
+    monkeypatch.setattr("thumbnail_studio.routes.build_async_transform_runner", lambda _: fake_run)
+    monkeypatch.setattr("thumbnail_studio.routes.job_store", store)
+    endpoint = "/api/transform-jobs"
+    body = {"videos": [{"id": "a"}, {"id": "b"}], "requestId": "c" * 32}
+    status_url = f"{endpoint}/{body['requestId']}"
+    try:
+        assert client.post(endpoint, json=body).status_code == 202
+        assert started.wait(5)
+        assert client.post(endpoint, json=body).json["jobId"] == body["requestId"]
+        assert client.post(endpoint, json={**body, "prompt": "new"}).status_code == 409
+        assert client.get(status_url).cache_control.no_store
+        assert client.post(f"{status_url}/cancel").json["cancelRequested"]
+    finally:
+        release.set()
+        store._executor.shutdown(wait=True)
+    assert client.get(status_url).json["status"] == "cancelled"
+    assert calls == ["a"]

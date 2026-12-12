@@ -26,7 +26,7 @@ from thumbnail_studio.services.auth import (
     save_credentials,
 )
 from thumbnail_studio.services.gemini import GeminiService
-from thumbnail_studio.services.jobs import TransformJobStore
+from thumbnail_studio.services.jobs import JobConflict, TransformJobStore, selected_videos
 from thumbnail_studio.services.setup import (
     delete_google_client_secret,
     reload_settings,
@@ -100,6 +100,7 @@ def serialize_transform_job(job: dict[str, object]) -> dict[str, object]:
         "createdAt": job["createdAt"],
         "updatedAt": job["updatedAt"],
         "hasFailures": bool(job["failed"]),
+        "cancelRequested": job.get("cancelRequested", False),
     }
 
 
@@ -334,6 +335,7 @@ def auth_google_callback():
 
 @bp.post("/auth/google/disconnect")
 def auth_google_disconnect():
+    job_store.cancel_pending()
     clear_credentials(settings().youtube_token_file)
     session.pop("oauth_state", None)
     session.pop("oauth_code_verifier", None)
@@ -382,8 +384,11 @@ def api_transform_video(video_id: str):
     if error:
         return error
 
-    payload = request.get_json(silent=True) or {}
-    prompt = (payload.get("prompt") or settings().default_transform_prompt).strip()
+    payload = request.get_json(silent=True)
+    if not isinstance(payload, dict):
+        return jsonify({"ok": False, "message": "Expected a JSON object."}), HTTPStatus.BAD_REQUEST
+    value = payload.get("prompt", settings().default_transform_prompt)
+    prompt = value.strip() if isinstance(value, str) else ""
     official_thumbnail_url = payload.get("officialThumbnailUrl")
     pytube_thumbnail_url = payload.get("pytubeThumbnailUrl")
 
@@ -427,20 +432,20 @@ def api_batch_transform():
     if error:
         return error
 
-    payload = request.get_json(silent=True) or {}
-    prompt = (payload.get("prompt") or settings().default_transform_prompt).strip()
-    videos = payload.get("videos") or []
-
+    payload = request.get_json(silent=True)
+    if not isinstance(payload, dict):
+        return jsonify({"ok": False, "message": "Expected a JSON object."}), HTTPStatus.BAD_REQUEST
+    value = payload.get("prompt", settings().default_transform_prompt)
+    prompt = value.strip() if isinstance(value, str) else ""
     if not prompt:
         return (
             jsonify({"ok": False, "message": "A transformation prompt is required."}),
             HTTPStatus.BAD_REQUEST,
         )
-    if not isinstance(videos, list) or not videos:
-        return (
-            jsonify({"ok": False, "message": "Select at least one video to transform."}),
-            HTTPStatus.BAD_REQUEST,
-        )
+    try:
+        videos = selected_videos(payload.get("videos"))
+    except ValueError as exc:
+        return jsonify({"ok": False, "message": str(exc)}), HTTPStatus.BAD_REQUEST
 
     try:
         youtube = YouTubeService(settings(), credentials)
@@ -506,20 +511,20 @@ def api_create_transform_job():
     if error:
         return error
 
-    payload = request.get_json(silent=True) or {}
-    prompt = (payload.get("prompt") or settings().default_transform_prompt).strip()
-    videos = payload.get("videos") or []
-
+    payload = request.get_json(silent=True)
+    if not isinstance(payload, dict):
+        return jsonify({"ok": False, "message": "Expected a JSON object."}), HTTPStatus.BAD_REQUEST
+    value = payload.get("prompt", settings().default_transform_prompt)
+    prompt = value.strip() if isinstance(value, str) else ""
     if not prompt:
         return (
             jsonify({"ok": False, "message": "A transformation prompt is required."}),
             HTTPStatus.BAD_REQUEST,
         )
-    if not isinstance(videos, list) or not videos:
-        return (
-            jsonify({"ok": False, "message": "Select at least one video to transform."}),
-            HTTPStatus.BAD_REQUEST,
-        )
+    try:
+        videos = selected_videos(payload.get("videos"))
+    except ValueError as exc:
+        return jsonify({"ok": False, "message": str(exc)}), HTTPStatus.BAD_REQUEST
 
     try:
         YouTubeService(settings(), credentials)
@@ -529,7 +534,10 @@ def api_create_transform_job():
             prompt=prompt,
             videos=videos,
             runner=build_async_transform_runner(settings()),
+            **({"request_id": payload["requestId"]} if "requestId" in payload else {}),
         )
+    except JobConflict as exc:
+        return jsonify({"ok": False, "message": str(exc)}), HTTPStatus.CONFLICT
     except Exception as exc:  # noqa: BLE001
         logger.exception("Async transform job creation failed")
         return jsonify({"ok": False, "message": str(exc)}), HTTPStatus.BAD_REQUEST
@@ -552,16 +560,23 @@ def api_create_transform_job():
 
 @bp.get("/api/transform-jobs/<job_id>")
 def api_transform_job_status(job_id: str):
-    job = job_store.get_job(job_id)
+    return _job_response(job_store.get_job(job_id))
+
+
+@bp.post("/api/transform-jobs/<job_id>/cancel")
+def api_cancel_transform_job(job_id: str):
+    _, error = require_credentials()
+    if error:
+        return error
+    return _job_response(job_store.cancel_job(job_id))
+
+
+def _job_response(job):
     if job is None:
         return jsonify({"ok": False, "message": "Transform job not found."}), HTTPStatus.NOT_FOUND
-
-    return jsonify(
-        {
-            "ok": True,
-            **serialize_transform_job(job),
-        }
-    )
+    response = jsonify({"ok": True, **serialize_transform_job(job)})
+    response.cache_control.no_store = True
+    return response
 
 
 @bp.get("/media/<media_kind>/<path:filename>")

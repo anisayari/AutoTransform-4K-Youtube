@@ -21,9 +21,9 @@
         </div>
 
         <div class="topbar-status">
-          <span class="badge {{ 'badge-ok' if auth_status.connected else 'badge-warn' }}">
+          <span id="youtubeStatus" class="badge {{ 'badge-ok' if auth_status.connected else 'badge-warn' }}">
             <span class="badge-dot"></span>
-            {{ 'YouTube connected' if auth_status.connected else 'YouTube not connected' }}
+            <span id="youtubeStatusText">{{ 'YouTube connected' if auth_status.connected else 'YouTube not connected' }}</span>
           </span>
           <span class="badge {{ 'badge-ok' if auth_status.geminiConfigured else 'badge-warn' }}">
             <span class="badge-dot"></span>
@@ -34,12 +34,10 @@
         <div class="topbar-spacer"></div>
 
         <div class="topbar-actions">
-          {% if not auth_status.connected %}
-          <a class="btn btn-primary btn-sm" href="{{ url_for('app.auth_google_start') }}" data-oauth-warning-link>
+          <a id="connectButton" {% if auth_status.connected %}hidden{% endif %} class="btn btn-primary btn-sm" href="{{ url_for('app.auth_google_start') }}" data-oauth-warning-link>
             <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M15 3h4a2 2 0 0 1 2 2v14a2 2 0 0 1-2 2h-4"/><polyline points="10 17 15 12 10 7"/><line x1="15" y1="12" x2="3" y2="12"/></svg>
             Connect
           </a>
-          {% endif %}
           <a class="btn btn-ghost btn-sm" href="{{ url_for('app.setup') }}">
             <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="3"/><path d="M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 0 1-2.83 2.83l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 0 1-4 0v-.09A1.65 1.65 0 0 0 9 19.4a1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 0 1-2.83-2.83l.06-.06A1.65 1.65 0 0 0 4.68 15a1.65 1.65 0 0 0-1.51-1H3a2 2 0 0 1 0-4h.09A1.65 1.65 0 0 0 4.6 9a1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 0 1 2.83-2.83l.06.06A1.65 1.65 0 0 0 9 4.68a1.65 1.65 0 0 0 1-1.51V3a2 2 0 0 1 4 0v.09a1.65 1.65 0 0 0 1 1.51 1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 0 1 2.83 2.83l-.06.06A1.65 1.65 0 0 0 19.4 9a1.65 1.65 0 0 0 1.51 1H21a2 2 0 0 1 0 4h-.09a1.65 1.65 0 0 0-1.51 1z"/></svg>
             Setup
@@ -74,7 +72,7 @@
             <div class="mt-md" style="display:flex;gap:8px">
               <button id="transformSelectionButton" class="btn btn-primary flex-1" type="button" disabled>
                 <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><polygon points="13 2 3 14 12 14 11 22 21 10 12 10 13 2"/></svg>
-                Queue selection
+                Generate and upload selection
               </button>
             </div>
             <div class="cost-panel mt-md">
@@ -88,9 +86,13 @@
               </div>
               <p class="form-hint mt-sm">Estimate based on the current published Gemini Developer API 4K image price. Input tokens can vary slightly.</p>
             </div>
+            <p class="form-hint mt-sm">Each transform uses Gemini and publishes the result to YouTube. Stopping skips waiting videos. A video already started can still be billed and uploaded.</p>
             <div id="batchProgress" class="mt-md" style="display:none">
               <div class="progress-bar"><div id="batchProgressFill" class="progress-fill" style="width:0%"></div></div>
-              <div id="batchProgressLabel" class="form-hint mt-sm" style="text-align:center"></div>
+              <div id="batchProgressLabel" role="status" class="form-hint mt-sm" style="text-align:center"></div>
+              <button id="stopBatchButton" class="btn btn-ghost btn-sm mt-sm" type="button" hidden>Stop remaining videos</button>
+              <button id="checkBatchButton" class="btn btn-ghost btn-sm mt-sm" type="button" hidden>Check status</button>
+              <button id="dismissBatchButton" class="btn btn-ghost btn-sm mt-sm" type="button" hidden>Dismiss missing job</button>
             </div>
           </div>
 
@@ -139,7 +141,7 @@
       </div>
     </div>
 
-    <div id="toastContainer" class="toast-container"></div>
+    <div id="toastContainer" class="toast-container" aria-live="polite"></div>
     <div class="modal-backdrop" data-log-modal aria-hidden="true">
       <div class="modal-card modal-card-log" role="dialog" aria-modal="true" aria-labelledby="jobLogTitle">
         <div class="modal-log-header">

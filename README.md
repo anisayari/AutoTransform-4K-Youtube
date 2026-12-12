@@ -219,6 +219,24 @@ GEMINI_API_KEY=your-gemini-key
 6. Run the transform
 7. The app uploads the new 4K-ready thumbnail to YouTube
 
+### Tracking paid work
+
+Use `Generate and upload selection` to start a batch. Each successful transform
+is published on YouTube. The estimate updates as you select videos. Keep the
+studio open to see per-video progress. `Stop remaining videos` skips anything
+that has yet to start. An active transform may still incur a charge and upload
+its result. Disconnecting also stops waiting work on the local server.
+
+If tracking is interrupted, the studio checks progress again without starting
+another batch. `Check status` lets you check immediately. When session storage
+is available, reloading the same tab restores tracking from the job ID and
+video selection. The tab stores no prompt for this recovery.
+
+Jobs and duplicate-request protection live in a single server process.
+Restarting the server clears this history. If the record is missing, verify
+the actual thumbnails on your channel before dismissing it and deciding
+which videos still need work.
+
 ## Useful environment variables
 
 - `GOOGLE_CLIENT_SECRETS_FILE`: path to the OAuth client file
